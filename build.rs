@@ -34,7 +34,11 @@ fn main() {
 }
 
 fn run() -> Result<(), Box<dyn Error>> {
-    let version = llvm_config(false, "--version")?;
+    println!(
+        "cargo:rerun-if-env-changed=TABLEGEN_{}0_PREFIX",
+        LLVM_MAJOR_VERSION
+    );
+    let version = llvm_config(false, &["--version"])?;
 
     if !version.starts_with(&format!("{LLVM_MAJOR_VERSION}.")) {
         return Err(format!(
@@ -45,10 +49,10 @@ fn run() -> Result<(), Box<dyn Error>> {
 
     println!("cargo:rerun-if-changed=wrapper.h");
     println!("cargo:rerun-if-changed=cc");
-    let libdir = llvm_config(false, "--libdir")?;
+    let libdir = llvm_config(false, &["--libdir"])?;
     println!("cargo:rustc-link-search={libdir}");
 
-    let includedir = llvm_config(false, "--includedir")?;
+    let includedir = llvm_config(false, &["--includedir"])?;
     build_c_library(Path::new(&includedir))?;
     let link_static = resolve_link_mode()?;
 
@@ -63,7 +67,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         }
     }
 
-    for name in llvm_config(link_static, "--libnames")?
+    for name in llvm_config(link_static, &["--libnames", "tablegen"])?
         .trim()
         .split(' ')
         .filter(|s| !s.is_empty())
@@ -82,7 +86,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         );
     }
 
-    for flag in llvm_config(link_static, "--system-libs")?
+    for flag in llvm_config(link_static, &["--system-libs", "tablegen"])?
         .trim()
         .split(' ')
         .filter(|s| !s.is_empty())
@@ -140,7 +144,7 @@ fn run() -> Result<(), Box<dyn Error>> {
 }
 
 fn build_c_library(includedir: &Path) -> Result<(), Box<dyn Error>> {
-    let cxxflags = llvm_config(false, "--cxxflags")?;
+    let cxxflags = llvm_config(false, &["--cxxflags"])?;
     let unoptimized = env::var("OPT_LEVEL").as_deref() == Ok("0");
     let cxxflags = cxxflags.split_whitespace().filter(|flag| {
         !(flag.starts_with("-std:")
@@ -193,7 +197,7 @@ fn get_system_libcpp() -> Option<&'static str> {
 }
 
 fn resolve_link_mode() -> Result<bool, Box<dyn Error>> {
-    let available = llvm_config(true, "--libnames").is_ok();
+    let available = llvm_config(true, &["--libnames", "tablegen"]).is_ok();
     if cfg!(feature = "force-static") {
         if !available {
             return Err(
@@ -206,27 +210,36 @@ fn resolve_link_mode() -> Result<bool, Box<dyn Error>> {
     }
 }
 
-fn llvm_config(link_static: bool, argument: &str) -> Result<String, Box<dyn Error>> {
-    let prefix = env::var(format!("TABLEGEN_{}0_PREFIX", LLVM_MAJOR_VERSION))
-        .map(|path| Path::new(&path).join("bin"))
-        .unwrap_or_default();
-    let static_flag = if link_static { "--link-static " } else { "" };
-    let call = format!(
-        "{} {static_flag}{argument}",
-        prefix.join("llvm-config").display()
-    );
-
-    let output = if cfg!(target_os = "windows") {
-        Command::new("cmd").args(["/C", &call]).output()?
+fn llvm_config(link_static: bool, arguments: &[&str]) -> Result<String, Box<dyn Error>> {
+    let prefix = env::var_os(format!("TABLEGEN_{}0_PREFIX", LLVM_MAJOR_VERSION));
+    let executable_name = if cfg!(target_os = "windows") {
+        "llvm-config.exe"
     } else {
-        Command::new("sh").arg("-c").arg(&call).output()?
+        "llvm-config"
     };
-
-    if !output.status.success() {
-        return Err(format!("llvm-config {static_flag}{argument} failed").into());
+    let executable = prefix.as_ref().map_or_else(
+        || Path::new(executable_name).to_path_buf(),
+        |prefix| Path::new(prefix).join("bin").join(executable_name),
+    );
+    if prefix.is_some() {
+        println!("cargo:rerun-if-changed={}", executable.display());
     }
-
-    Ok(str::from_utf8(&output.stdout)?.trim().to_string())
+    let mut command = Command::new(executable);
+    if link_static {
+        command.arg("--link-static");
+    }
+    command.args(arguments);
+    let output = command
+        .output()
+        .map_err(|error| format!("failed to run {command:?}: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "{command:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )
+        .into());
+    }
+    Ok(str::from_utf8(&output.stdout)?.trim().into())
 }
 
 fn parse_library_name(name: &str) -> Result<&str, String> {

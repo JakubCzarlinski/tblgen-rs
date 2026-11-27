@@ -13,11 +13,11 @@ exclude = ["doc/"]
 
 [dependencies]
 paste = "1.0.15"
-thiserror = "2.0.12"
+thiserror = "2.0.21"
 
 [build-dependencies]
 bindgen = "0.73.2"
-cc = "1.2.17"
+cc = { version = "1.12", features = ["parallel"] }
 
 [features]
 default = ["llvm23-0"]
