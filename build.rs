@@ -45,20 +45,17 @@ fn run() -> Result<(), Box<dyn Error>> {
 
     println!("cargo:rerun-if-changed=wrapper.h");
     println!("cargo:rerun-if-changed=cc");
-    println!(
-        "cargo:rustc-link-search={}",
-        llvm_config(false, "--libdir")?
-    );
+    let libdir = llvm_config(false, "--libdir")?;
+    println!("cargo:rustc-link-search={libdir}");
 
-    build_c_library()?;
-
+    let includedir = llvm_config(false, "--includedir")?;
+    build_c_library(Path::new(&includedir))?;
     let link_static = resolve_link_mode()?;
 
     // When using the shared libLLVM, it may not export all C++ symbols that
     // libCTableGen.a references (e.g. VarInit::getName()). Link the available
     // static component libs to cover the gap.
     if !link_static {
-        let libdir = llvm_config(false, "--libdir")?;
         for lib in &["LLVMTableGen", "LLVMSupport", "LLVMDemangle"] {
             if Path::new(&format!("{}/lib{}.a", libdir, lib)).exists() {
                 println!("cargo:rustc-link-lib=static={}", lib);
@@ -110,14 +107,30 @@ fn run() -> Result<(), Box<dyn Error>> {
         }
     }
 
-    if let Some(name) = get_system_libcpp() {
-        println!("cargo:rustc-link-lib={name}");
+    println!("cargo:rerun-if-env-changed=CXXSTDLIB");
+    let stdlib = match env::var("CXXSTDLIB") {
+        Ok(name) if name.is_empty() => None,
+        Ok(name) => Some(name),
+        Err(env::VarError::NotPresent) => get_system_libcpp().map(str::to_owned),
+        Err(error) => return Err(error.into()),
+    };
+    if let Some(name) = stdlib {
+        let kind = if cfg!(feature = "static-cxx-stdlib") {
+            let archive = Path::new(&libdir).join(format!("lib{name}.a"));
+            if archive.is_file() {
+                println!("cargo:rerun-if-changed={}", archive.display());
+            }
+            "static:-bundle="
+        } else {
+            ""
+        };
+        println!("cargo:rustc-link-lib={kind}{name}");
     }
 
     bindgen::builder()
         .header("wrapper.h")
         .clang_arg("-Icc/include")
-        .clang_arg(format!("-I{}", llvm_config(false, "--includedir")?))
+        .clang_arg(format!("-I{includedir}"))
         .default_enum_style(bindgen::EnumVariation::ModuleConsts)
         .parse_callbacks(Box::new(bindgen::CargoCallbacks::new()))
         .generate()?
@@ -126,44 +139,19 @@ fn run() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn filter_fortify_source(flags: &str) -> String {
-    flags
-        .split_whitespace()
-        .filter(|flag| !flag.starts_with("-D_FORTIFY_SOURCE"))
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-fn filter_std_flag(flags: &str) -> String {
-    // Remove -std:c++XX or -std=c++XX from `llvm-config --cxxflags` so std("c++20") survives
-    flags
-        .split_whitespace()
-        .filter(|flag| !flag.starts_with("-std:") && !flag.starts_with("-std="))
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-fn build_c_library() -> Result<(), Box<dyn Error>> {
-    let raw_cxxflags = llvm_config(false, "--cxxflags")?;
-    let raw_cflags = llvm_config(false, "--cflags")?;
-
-    // The cc crate does not add -O when OPT_LEVEL=0, so -D_FORTIFY_SOURCE (which
-    // glibc requires to be paired with optimization) causes a #warning that
-    // -Werror turns into a hard error. Strip it only when compiling without
-    // optimization; otherwise keep it for the runtime hardening it provides.
-    let (cxxflags, cflags) = if env::var("OPT_LEVEL").as_deref() == Ok("0") {
-        (
-            filter_std_flag(&filter_fortify_source(&raw_cxxflags)),
-            filter_fortify_source(&raw_cflags),
-        )
-    } else {
-        (filter_std_flag(&raw_cxxflags), raw_cflags)
-    };
-    unsafe { env::set_var("CXXFLAGS", cxxflags) };
-    unsafe { env::set_var("CFLAGS", cflags) };
+fn build_c_library(includedir: &Path) -> Result<(), Box<dyn Error>> {
+    let cxxflags = llvm_config(false, "--cxxflags")?;
+    let unoptimized = env::var("OPT_LEVEL").as_deref() == Ok("0");
+    let cxxflags = cxxflags.split_whitespace().filter(|flag| {
+        !(flag.starts_with("-std:")
+            || flag.starts_with("-std=")
+            || unoptimized && flag.starts_with("-D_FORTIFY_SOURCE"))
+    });
 
     cc::Build::new()
         .cpp(true)
+        .cpp_link_stdlib(None)
+        .flags(cxxflags)
         .files(
             read_dir("cc/lib")?
                 .collect::<Result<Vec<_>, _>>()?
@@ -172,7 +160,7 @@ fn build_c_library() -> Result<(), Box<dyn Error>> {
                 .filter(|path| path.is_file() && path.extension() == Some(OsStr::new("cpp"))),
         )
         .include("cc/include")
-        .include(llvm_config(false, "--includedir")?)
+        .include(includedir)
         .flag(if cfg!(target_env = "msvc") {
             "/WX-" // LLVM 22.1.7 headers trigger C4245/C4244 on MSVC; don't treat as errors
         } else {
